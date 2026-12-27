@@ -912,7 +912,7 @@ function doPost(e) {
         toast('Browser storage limit reached. Try linking large files via URL instead of uploading.', 'error');
       }
       if (!skipRemote && syncCfg.webAppUrl && syncCfg.autoSync) {
-        debouncedPushToSheet();
+        scheduleSync(800);
       }
     }
 
@@ -1194,6 +1194,14 @@ function doPost(e) {
       };
     }
 
+    function sheetDay(v) {
+      if (!v) return todayISO();
+      const s = String(v);
+      if (!s.includes('T')) return s.slice(0, 10);
+      const d = new Date(s);
+      return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+    }
+
     function applySheetsData(data) {
       if (!data) return;
       const parseJson = (val, fallback) => {
@@ -1225,7 +1233,7 @@ function doPost(e) {
           dailyHoursTarget: Number(s.dailyHoursTarget || 3),
           dailyTasksTarget: Number(s.dailyTasksTarget || 3),
           studiedMinutesToday: Number(s.studiedMinutesToday || 0),
-          lastStudyDate: String(s.lastStudyDate || todayISO()).slice(0, 10),
+          lastStudyDate: sheetDay(s.lastStudyDate),
           streakDays: Number(s.streakDays || 1),
           notesBySubject: parseJson(s.notesBySubjectJson, {})
         }));
@@ -1244,7 +1252,7 @@ function doPost(e) {
         state.todos = data.Todos.map(t => ({
           id: String(t.id), studentId: String(t.studentId), title: String(t.title),
           subjectId: String(t.subjectId || ''), priority: String(t.priority || 'Medium'),
-          dueDate: String(t.dueDate || todayISO()).slice(0, 10),
+          dueDate: sheetDay(t.dueDate),
           completed: t.completed === true || String(t.completed).toLowerCase() === 'true',
           createdAt: t.createdAt || new Date().toISOString(), completedAt: t.completedAt || null
         }));
@@ -1297,7 +1305,6 @@ function doPost(e) {
         }));
       }
       if (Array.isArray(data.Notifications)) {
-        const prevIds = new Set(ensureNotifications().map(n => n.id));
         state.notifications = data.Notifications.map(n => ({
           id: String(n.id), type: String(n.type || 'study_started'),
           roomId: String(n.roomId || ''), roomName: String(n.roomName || ''),
@@ -1305,75 +1312,150 @@ function doPost(e) {
           message: String(n.message || ''), readBy: parseJson(n.readByJson, []),
           createdAt: n.createdAt || new Date().toISOString()
         }));
-        handleIncomingNotifications(prevIds);
       }
-      saveState(true);
+    }
+
+    // ---- Two-way sync: pull, merge per record, then push ----
+    const BASE_KEY = STORAGE_KEY + '_syncbase';
+
+    function canon(v) {
+      if (Array.isArray(v)) return '[' + v.map(canon).join(',') + ']';
+      if (v && typeof v === 'object') {
+        return '{' + Object.keys(v).sort().filter(k => v[k] !== '' && v[k] != null)
+          .map(k => k + ':' + canon(v[k])).join(',') + '}';
+      }
+      return JSON.stringify(v ?? '');
+    }
+
+    // base = last synced copy, so we can tell which side changed or deleted something
+    function merge3(base, local, remote) {
+      if (canon(local) === canon(remote)) return local;
+      if (canon(local) === canon(base)) return remote;
+      if (canon(remote) === canon(base)) return local;
+      if (Array.isArray(local) && Array.isArray(remote)) {
+        const key = x => (x && typeof x === 'object') ? String(x.id || x.studentId) : String(x);
+        const index = arr => new Map((Array.isArray(arr) ? arr : []).map(x => [key(x), x]));
+        const b = index(base), l = index(local), r = index(remote);
+        return [...new Set([...r.keys(), ...l.keys()])]
+          .map(k => merge3(b.get(k), l.get(k), r.get(k)))
+          .filter(x => x !== undefined);
+      }
+      const isObj = o => o && typeof o === 'object' && !Array.isArray(o);
+      if (isObj(local) && isObj(remote)) {
+        const out = {};
+        new Set([...Object.keys(remote), ...Object.keys(local)]).forEach(k => {
+          const v = merge3(base ? base[k] : undefined, local[k], remote[k]);
+          if (v !== undefined) out[k] = v;
+        });
+        return out;
+      }
+      return local === undefined ? remote : local;
+    }
+
+    // Convert Sheet rows into the app's own shape without touching the live state
+    function sheetToState(data) {
+      const live = state;
+      state = JSON.parse(JSON.stringify(live));
+      try {
+        applySheetsData(data);
+        state.materials.forEach(m => {
+          const mine = live.materials.find(x => x.id === m.id);
+          if (mine && m.contentType === 'file') m.contentValue = mine.contentValue;
+        });
+        return state;
+      } finally { state = live; }
+    }
+
+    function isUserBusy() {
+      const modal = document.getElementById('modal-root');
+      const el = document.activeElement;
+      return (modal && modal.children.length > 0) || Boolean(el && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName));
     }
 
     let pushTimer = null;
-    function debouncedPushToSheet() {
+    let syncRunning = false;
+    function scheduleSync(delay) {
       clearTimeout(pushTimer);
-      pushTimer = setTimeout(() => pushToSheet(true), 800);
+      pushTimer = setTimeout(() => syncNow(true), delay);
     }
 
-    async function pushToSheet(silent) {
-      if (!syncCfg.webAppUrl) return;
+    async function syncNow(silent) {
+      if (!syncCfg.webAppUrl) {
+        if (!silent) toast('Add your Google Apps Script Web App URL first.', 'warning');
+        return;
+      }
+      if (syncRunning) { scheduleSync(1500); return; }
+      syncRunning = true;
       ui.syncing = true;
       updateSyncBadge();
       try {
-        const res = await fetch(syncCfg.webAppUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-          body: JSON.stringify({ action: 'saveAll', data: serializeForSheets() })
-        });
+        const url = syncCfg.webAppUrl;
+        const sep = url.includes('?') ? '&' : '?';
+        const res = await fetch(url + sep + 'action=loadAll&t=' + Date.now());
         const json = await res.json();
-        if (!json.ok) throw new Error(json.error || 'Sync failed');
+        if (!json.ok) throw new Error(json.error || 'Pull failed');
+        // Don't swap data underneath an open form; try again shortly
+        if (silent && isUserBusy()) { scheduleSync(3000); return; }
+
+        const hasRows = Object.values(json.data || {}).some(a => Array.isArray(a) && a.length);
+        let base = null;
+        try { base = JSON.parse(localStorage.getItem(BASE_KEY)); } catch (e) {}
+        if (base && base.url !== url) base = null;
+
+        let remote = null, merged = state;
+        if (hasRows) {
+          remote = sheetToState(json.data);
+          if (base) {
+            merged = merge3(base.state, state, remote);
+          } else {
+            // First sync on this device: the Sheet wins. Keep a backup of local data.
+            try { localStorage.setItem(STORAGE_KEY + '_backup', JSON.stringify(state)); } catch (e) {}
+            merged = remote;
+          }
+        }
+
+        if (canon(merged) !== canon(state)) {
+          const prevIds = new Set(ensureNotifications().map(n => n.id));
+          state = merged;
+          saveState(true);
+          handleIncomingNotifications(prevIds);
+          render();
+        }
+
+        const snapshot = JSON.stringify({ url, state });
+        if (!remote || canon(state) !== canon(remote)) {
+          const post = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+            body: JSON.stringify({ action: 'saveAll', data: serializeForSheets() })
+          });
+          const out = await post.json();
+          if (!out.ok) throw new Error(out.error || 'Push failed');
+        }
+        localStorage.setItem(BASE_KEY, snapshot);
+
         syncCfg.lastSyncedAt = new Date().toISOString();
         syncCfg.lastError = '';
         saveSyncCfg();
-        if (!silent) toast('Synced all data to Google Sheet!', 'success');
+        if (!silent) toast('Synced with Google Sheet!', 'success');
       } catch (err) {
         syncCfg.lastError = err.message || 'Could not reach Apps Script URL';
         saveSyncCfg();
         if (!silent) toast('Sheet sync failed: ' + syncCfg.lastError, 'error');
       } finally {
+        syncRunning = false;
         ui.syncing = false;
         updateSyncBadge();
       }
     }
 
-    async function pullFromSheet() {
-      if (!syncCfg.webAppUrl) {
-        toast('Add your Google Apps Script Web App URL first.', 'warning');
-        return;
-      }
-      ui.syncing = true;
-      updateSyncBadge();
-      try {
-        const sep = syncCfg.webAppUrl.includes('?') ? '&' : '?';
-        const res = await fetch(syncCfg.webAppUrl + sep + 'action=loadAll');
-        const json = await res.json();
-        if (!json.ok) throw new Error(json.error || 'Pull failed');
-        const hasAnyRows = json.data && Object.values(json.data).some(arr => Array.isArray(arr) && arr.length > 0);
-        if (!hasAnyRows) {
-          toast('Connected Sheet is empty — click "Push All to Sheet" first to populate it.', 'warning');
-          return;
-        }
-        applySheetsData(json.data);
-        syncCfg.lastSyncedAt = new Date().toISOString();
-        syncCfg.lastError = '';
-        saveSyncCfg();
-        toast('Loaded latest data from Google Sheet!', 'success');
-        render();
-      } catch (err) {
-        syncCfg.lastError = err.message || 'Could not pull from Sheet';
-        saveSyncCfg();
-        toast('Pull failed: ' + syncCfg.lastError, 'error');
-      } finally {
-        ui.syncing = false;
-        updateSyncBadge();
-      }
-    }
+    // Keep devices up to date automatically
+    const autoPull = () => {
+      if (syncCfg.webAppUrl && syncCfg.autoSync && !document.hidden) syncNow(true);
+    };
+    setInterval(autoPull, 15000);
+    document.addEventListener('visibilitychange', autoPull);
+    window.addEventListener('online', autoPull);
 
     async function testSheetConnection() {
       if (!syncCfg.webAppUrl) {
@@ -3787,6 +3869,7 @@ function doPost(e) {
           saveSyncCfg();
           toast('Google Sheet config saved!', 'success');
           render();
+          syncNow(false);
         };
       }
     }
@@ -4143,7 +4226,7 @@ function doPost(e) {
           testSheetConnection();
           break;
         case 'push-sheet':
-          pushToSheet(false);
+          syncNow(false);
           break;
         case 'toggle-theme':
           toggleTheme();
@@ -4209,13 +4292,14 @@ function doPost(e) {
           }
           break;
         case 'pull-sheet':
-          pullFromSheet();
+          syncNow(false);
           break;
       }
     });
 
     // Boot
     render();
+    autoPull();
   })();
   </script>
 </body>
